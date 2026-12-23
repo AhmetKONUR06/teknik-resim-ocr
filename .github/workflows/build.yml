@@ -20,7 +20,8 @@ jobs:
 
       - name: EXE Derle
         run: |
-          pyinstaller --onefile --collect-all gradio --collect-all rapidocr_onnxruntime arayuz_uygulamasi.py
+                 pyinstaller --onefile --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all rapidocr_onnxruntime arayuz_uygulamasi.py
+
 
       - name: EXE Dosyasini Paketle
         uses: actions/upload-artifact@v4
