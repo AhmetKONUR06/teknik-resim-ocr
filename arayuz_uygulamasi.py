@@ -1,3 +1,5 @@
+import threading
+import webview
 import gradio as gr
 import fitz
 import pandas as pd
@@ -81,8 +83,8 @@ def teknik_resim_analiz_et(pdf_file, balon1_tur, balon5_tur):
 
     return df, out_csv
 
-with gr.Blocks(title="GD&T Analiz Programı") as demo:
-    gr.Markdown("# 🛠️ Akıllı Teknik Resim GD&T Analiz Sistemi (Masaüstü Uygulaması)")
+with gr.Blocks(title="HBT CMM Export CSV") as demo:
+        gr.Markdown("# 🛠️ HBT CMM Export CSV")
     with gr.Row():
         with gr.Column():
             pdf_input = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
@@ -96,5 +98,11 @@ with gr.Blocks(title="GD&T Analiz Programı") as demo:
     btn.click(fn=teknik_resim_analiz_et, inputs=[pdf_input, balon1_secim, balon5_secim], outputs=[output_table, output_file])
 
 if __name__ == '__main__':
-    demo.launch(inbrowser=True, share=False)
+    threading.Thread(
+        target=lambda: demo.launch(inbrowser=False, share=False, server_port=7860),
+        daemon=True
+    ).start()
+        webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1200, height=800)
+    webview.start()
+
 
