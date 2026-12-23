@@ -16,12 +16,11 @@ jobs:
 
       - name: Kutuphaneleri Yukle
         run: |
-          pip install pyinstaller gradio pymupdf rapidocr_onnxruntime pandas opencv-python-headless
+          pip install pyinstaller pywebview gradio pymupdf rapidocr_onnxruntime pandas opencv-python-headless
 
       - name: EXE Derle
         run: |
-                 pyinstaller --onefile --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all rapidocr_onnxruntime arayuz_uygulamasi.py
-
+          pyinstaller --onefile --noconsole --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all rapidocr_onnxruntime --collect-all webview arayuz_uygulamasi.py
 
       - name: EXE Dosyasini Paketle
         uses: actions/upload-artifact@v4
