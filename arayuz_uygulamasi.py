@@ -102,7 +102,8 @@ if __name__ == '__main__':
         target=lambda: demo.launch(inbrowser=False, share=False, server_port=7860),
         daemon=True
     ).start()
-        webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1200, height=800)
+    webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1200, height=800)
     webview.start()
+
 
 
