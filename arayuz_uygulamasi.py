@@ -84,7 +84,7 @@ def teknik_resim_analiz_et(pdf_file, balon1_tur, balon5_tur):
     return df, out_csv
 
 with gr.Blocks(title="HBT CMM Export CSV") as demo:
-        gr.Markdown("# 🛠️ HBT CMM Export CSV")
+    gr.Markdown("# 🛠️ HBT CMM Export CSV")
     with gr.Row():
         with gr.Column():
             pdf_input = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
