@@ -1,238 +1,177 @@
-import re
-import threading
-import webview
+import os, re, threading, webview, fitz, cv2
 import gradio as gr
-import fitz  # PyMuPDF
-import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
 ocr = RapidOCR()
 
-GDT_KISALTMALAR = [
-    ("POS", ["⌖", "POS", "KONUM", "POSITION"]),
-    ("Perp", ["⊥", "PERP", "DİKLİK", "PERPENDICULARITY"]),
-    ("Par", ["∥", "//", "PAR", "PARALELLİK", "PARALLELISM"]),
-    ("Ang", ["∠", "ANG", "AÇISALLIK", "ANGULARITY"]),
-    ("Flat", ["⏥", "FLAT", "DÜZLEMSELLİK", "FLATNESS"]),
-    ("Str", ["⏤", "STR", "DOĞRUSALLIK", "STRAIGHTNESS"]),
-    ("Cyl", ["⌭", "CYL", "SİLİNDİRİKLİK", "CYLINDRICITY"]),
-    ("Circ", ["○", "CIRC", "DAİRESELLİK", "ROUNDNESS"]),
-    ("LineProf", ["⌒", "LINEPROF", "ÇİZGİ PROFİLİ"]),
-    ("Prof", ["⌓", "PROF", "PROFİL", "PROFILE"]),
-    ("Conc", ["◎", "CONC", "EŞMERKEZLİLİK", "CONCENTRICITY"]),
-    ("Sym", ["⌯", "SYM", "SİMETRİKLİK", "SYMMETRY"]),
-    ("TotRun", ["⌰", "TOTRUN", "TOPLAM SALGI", "TOTAL RUNOUT"]),
-    ("Runout", ["↗", "RUNOUT", "SALGI"]),
+GDT_MAP = [
+    ("POS", ["⌖", "POS"]), ("Perp", ["⊥", "PERP"]), ("Par", ["∥", "//", "PAR"]),
+    ("Ang", ["∠", "ANG"]), ("Flat", ["⏥", "FLAT"]), ("Str", ["⏤", "STR"]),
+    ("Cyl", ["⌭", "CYL"]), ("Circ", ["○", "CIRC"]), ("LineProf", ["⌒", "LINEPROF"]),
+    ("Prof", ["⌓", "PROF"]), ("Conc", ["◎", "CONC"]), ("Sym", ["⌯", "SYM"]),
+    ("TotRun", ["⌰", "TOTRUN"]), ("Runout", ["↗", "RUNOUT"])
 ]
 
-def kirmizi_mi(img_bgr, kutu):
-    xs = [int(p[0]) for p in kutu]
-    ys = [int(p[1]) for p in kutu]
-    x1, x2 = max(0, min(xs) - 4), min(img_bgr.shape[1], max(xs) + 4)
-    y1, y2 = max(0, min(ys) - 4), min(img_bgr.shape[0], max(ys) + 4)
-    bolge = img_bgr[y1:y2, x1:x2]
-    if bolge.size == 0:
-        return False
-    hsv = cv2.cvtColor(bolge, cv2.COLOR_BGR2HSV)
-    mask1 = cv2.inRange(hsv, np.array([0, 70, 50]), np.array([12, 255, 255]))
-    mask2 = cv2.inRange(hsv, np.array([165, 70, 50]), np.array([180, 255, 255]))
-    kirmizi_oran = np.sum((mask1 | mask2) > 0) / bolge.shape[0] / bolge.shape[1]
-    return kirmizi_oran > 0.08
+def fmt(v):
+    return "0" if abs(v) < 1e-9 else f"{v:.6f}".rstrip('0').rstrip('.')
 
-def gdt_sembol_tani_gorsel(img_bgr, kutu):
-    xs = [int(p[0]) for p in kutu]
-    ys = [int(p[1]) for p in kutu]
-    x1, y1, y2 = min(xs), min(ys), max(ys)
+def drf_var(m):
+    t = re.sub(r'LINEPROF|PROF|PROFILE|PROFİL|ÇİZGİ', '', m.upper())
+    return any(h not in ("M", "L") for h in re.sub(r'[^A-Z]', '', t))
+
+def sembol_tani(img, bbox):
+    x1, y1, x2, y2 = [int(v) for v in bbox]
     h = max(10, y2 - y1)
-    sx1 = max(0, x1 - int(h * 1.4))
-    sx2 = max(0, x1 - 2)
-    if sx2 - sx1 < 8:
+    sx1, sx2 = max(0, x1 - int(h * 1.6)), max(0, x1 - 1)
+    if sx2 - sx1 < 6:
         return None
-    sembol_img = img_bgr[max(0, y1 - 2):min(img_bgr.shape[0], y2 + 2), sx1:sx2]
-    gri = cv2.cvtColor(sembol_img, cv2.COLOR_BGR2GRAY)
-    _, bin_img = cv2.threshold(gri, 180, 255, cv2.THRESH_BINARY_INV)
-    
-    ih, iw = bin_img.shape
-    ic = bin_img[int(ih*0.2):int(ih*0.8), int(iw*0.2):int(iw*0.8)]
-    if ic.size == 0 or np.sum(ic > 0) < 5:
+    roi = img[max(0, y1 - 2):min(img.shape[0], y2 + 2), sx1:sx2]
+    gri = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    _, bw = cv2.threshold(gri, 190, 255, cv2.THRESH_BINARY_INV)
+    ih, iw = bw.shape
+    ic = bw[int(ih*0.15):int(ih*0.85), int(iw*0.15):int(iw*0.85)]
+    if ic.size == 0 or np.sum(ic > 0) < 4:
         return None
-
-    daireler = cv2.HoughCircles(gri, cv2.HOUGH_GRADIENT, dp=1.2, minDist=10,
-                                param1=50, param2=12, minRadius=int(h*0.18), maxRadius=int(h*0.45))
-    if daireler is not None:
+    if cv2.HoughCircles(gri, cv2.HOUGH_GRADIENT, 1.2, 8, param1=50, param2=11, minRadius=int(h*0.16), maxRadius=int(h*0.48)) is not None:
         return "POS"
-
-    yatay_proj = np.sum(ic > 0, axis=1)
-    dikey_proj = np.sum(ic > 0, axis=0)
-    alt_dolu = np.max(yatay_proj[int(len(yatay_proj)*0.6):]) > ic.shape[1] * 0.55
-    ust_dolu = np.max(yatay_proj[:int(len(yatay_proj)*0.4)]) > ic.shape[1] * 0.55
-    orta_dikey = np.max(dikey_proj[int(len(dikey_proj)*0.35):int(len(dikey_proj)*0.65)]) > ic.shape[0] * 0.55
-
-    if alt_dolu and not ust_dolu and orta_dikey:
+    yp, dp = np.sum(ic > 0, axis=1), np.sum(ic > 0, axis=0)
+    alt = np.max(yp[int(len(yp)*0.6):]) > ic.shape[1] * 0.5
+    ust = np.max(yp[:int(len(yp)*0.4)]) > ic.shape[1] * 0.5
+    dik = np.max(dp[int(len(dp)*0.3):int(len(dp)*0.7)]) > ic.shape[0] * 0.5
+    if alt and not ust and dik:
         return "Perp"
-    if alt_dolu and ust_dolu:
-        return "Flat"
-    return "Prof"
+    return "Flat" if (alt and ust) else "Prof"
 
-def tip_belirle(metin, img_bgr=None, kutu=None):
+def kirmizi_mi(img, bbox):
+    x1, y1, x2, y2 = [int(v) for v in bbox]
+    roi = img[max(0, y1-8):min(img.shape[0], y2+8), max(0, x1-8):min(img.shape[1], x2+8)]
+    if roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, np.array([0, 50, 40]), np.array([15, 255, 255])) | cv2.inRange(hsv, np.array([160, 50, 40]), np.array([180, 255, 255]))
+    return (np.sum(m > 0) / (roi.shape[0] * roi.shape[1])) > 0.03
+
+def coz(metin, img, bbox):
     temiz = re.sub(r'^\d+\s*[xX]\s*', '', metin.strip())
-    m_ust = temiz.upper()
-
-    for kisaltma, anahtarlar in GDT_KISALTMALAR:
-        if any(k in m_ust for k in anahtarlar):
-            return kisaltma
-
-    if re.search(r'\d+[.,]\d+\s*[ML]?\s*[A-Z]{0,3}$', m_ust) and img_bgr is not None and kutu is not None:
-        gorsel_tip = gdt_sembol_tani_gorsel(img_bgr, kutu)
-        if gorsel_tip:
-            return gorsel_tip
-
-    if "Ø" in temiz or "ø" in temiz or "DIA" in m_ust:
-        return "DIA"
-    if re.match(r'^R\s*\d+', m_ust) or "RAD" in m_ust:
-        return "Rad"
-    if re.match(r'^M\s*\d+', m_ust) or "THREAD" in m_ust:
-        return "Thread"
-    if re.match(r'^C\s*\d+', m_ust) or ("X" in m_ust and "45" in m_ust) or "CHAMF" in m_ust:
-        return "Chamf"
-    if "°" in temiz or "DEG" in m_ust:
-        return "Angle"
-    if re.search(r'\d+[.,]?\d*', temiz):
-        return "DIST"
-
-    return None
-
-def sayi_formatla(val_float):
-    if abs(val_float) < 1e-9:
-        return "0"
-    return f"{val_float:.6f}".rstrip('0').rstrip('.')
-
-def drf_datum_var_mi(metin):
-    temiz = metin.upper()
-    for kelime in ["LINEPROF", "PROF", "PROFILE", "PROFİL", "ÇİZGİ"]:
-        temiz = temiz.replace(kelime, "")
-    temiz = re.sub(r'[^A-Z]', '', temiz)
-    datum_harfleri = [h for h in temiz if h not in ("M", "L")]
-    return len(datum_harfleri) > 0
-
-def tolerans_ayristir(metin, tip):
-    # 1. Prof ve LineProf özel kuralı (DRF varsa /2 -> Form and Location, yoksa -> Form Only)
+    mu = temiz.upper()
+    tip = next((k for k, a in GDT_MAP if any(x in mu for x in a)), None)
+    if not tip and re.search(r'\b0[.,]\d+\s*[ML]?\s*[A-Z]{1,3}\b', mu):
+        tip = sembol_tani(img, bbox) or "Prof"
+    if not tip:
+        if "Ø" in temiz or "ø" in temiz or "DIA" in mu: tip = "DIA"
+        elif re.match(r'^R\s*\d+', mu) or "RAD" in mu: tip = "Rad"
+        elif re.match(r'^M\s*\d+', mu) or "THREAD" in mu: tip = "Thread"
+        elif re.match(r'^C\s*\d+', mu) or ("X" in mu and "45" in mu) or "CHAMF" in mu: tip = "Chamf"
+        elif "°" in temiz or "DEG" in mu: tip = "Angle"
+        elif re.search(r'\d+[.,]?\d*', temiz): tip = "DIST"
+    if not tip:
+        return None, None, None
     if tip in ("Prof", "LineProf"):
-        sayi = re.search(r'(\d+[.,]\d+|\d+)', metin)
-        if sayi:
-            val_float = float(sayi.group(1).replace(',', '.'))
-            if drf_datum_var_mi(metin):
-                yari = sayi_formatla(val_float / 2.0)
-                return yari, yari
-            else:
-                return sayi_formatla(val_float), "0"
-
-    # 2. Simetrik ± tolerans
-    eslesme_pm = re.search(r'±\s*(\d+[.,]\d+|\d+)', metin)
-    if eslesme_pm:
-        val = eslesme_pm.group(1).replace(',', '.')
-        return val, val
-
-    # 3. Çift sapmalı toleranslar (PC-DMIS Kuralı: PlusTol = ÜstSapma, MinusTol = -AltSapma)
-    cift = re.findall(r'[\+\-]\s*\d+[.,]?\d*', metin)
+        s = re.search(r'(\d+[.,]\d+|\d+)', temiz)
+        if s:
+            v = float(s.group(1).replace(',', '.'))
+            return (tip, fmt(v/2.0), fmt(v/2.0)) if drf_var(temiz) else (tip, fmt(v), "0")
+    pm = re.search(r'±\s*(\d+[.,]\d+|\d+)', temiz)
+    if pm:
+        v = pm.group(1).replace(',', '.')
+        return tip, v, v
+    cift = re.findall(r'[\+\-]\s*\d+[.,]?\d*', temiz)
     if len(cift) >= 2:
-        ust_val = float(cift[0].replace(' ', '').replace(',', '.'))
-        alt_val = float(cift[1].replace(' ', '').replace(',', '.'))
-        return sayi_formatla(ust_val), sayi_formatla(-alt_val)
-
-    # Tek taraflı +0.1 / 0 durumu
+        return tip, fmt(float(cift[0].replace(' ','').replace(',','.'))), fmt(-float(cift[1].replace(' ','').replace(',','.')))
     if len(cift) == 1:
-        ust_val = float(cift[0].replace(' ', '').replace(',', '.'))
-        return sayi_formatla(ust_val), "0"
+        return tip, fmt(float(cift[0].replace(' ','').replace(',','.'))), "0"
+    if tip in [k[0] for k in GDT_MAP]:
+        s = re.search(r'(\d+[.,]\d+)', temiz)
+        if s:
+            v = s.group(1).replace(',', '.')
+            return tip, v, v
+    return (tip, "0", "0") if tip == "Thread" else (tip, "0.2", "0.2")
 
-    # 4. Diğer Geometrik toleranslar
-    gdt_tipleri = [k[0] for k in GDT_KISALTMALAR]
-    if tip in gdt_tipleri:
-        sayi = re.search(r'(\d+[.,]\d+)', metin)
-        if sayi:
-            val = sayi.group(1).replace(',', '.')
-            return val, val
-
-    if tip == "Thread":
-        return "0", "0"
-
-    return "0.2", "0.2"
-
-def teknik_resim_analiz_et(pdf_file):
+def analiz_et(pdf_file):
     if pdf_file is None:
-        return "Lütfen bir PDF dosyası yükleyin.", None
-
+        return "Lütfen bir PDF yükleyin.", ""
     doc = fitz.open(pdf_file.name)
-    tum_kayitlar = []
-
-    # Tek veya çok sayfalı PDF'in tüm sayfalarını tara
+    tum = []
     for sayfa in doc:
+        sc = 300 / 72.0
         pix = sayfa.get_pixmap(dpi=300)
-        img_data = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-        img_bgr = cv2.cvtColor(img_data, cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
-
-        sonuclar, _ = ocr(img_bgr)
-        if not sonuclar:
-            continue
-
-        balonlar = []
-        olculer = []
-
-        for kutu, metin, guven in sonuclar:
-            temiz = metin.strip().rstrip('.')
-            x_merkez = (kutu[0][0] + kutu[2][0]) / 2
-            y_merkez = (kutu[0][1] + kutu[2][1]) / 2
-
-            # Kırmızı renkli rakam balonlarını ayır
-            if re.fullmatch(r'\d{1,3}', temiz) and kirmizi_mi(img_bgr, kutu):
-                balonlar.append({"no": int(temiz), "x": x_merkez, "y": y_merkez})
-            else:
-                olculer.append({"metin": metin.strip(), "x": x_merkez, "y": y_merkez, "kutu": kutu})
-
-        for b in balonlar:
-            yakinlar = [
-                o for o in olculer
-                if ((o["x"] - b["x"])**2 + (o["y"] - b["y"])**2)**0.5 < 280
-            ]
-            yakinlar.sort(key=lambda o: ((o["x"] - b["x"])**2 + (o["y"] - b["y"])**2)**0.5)
-
-            for y in yakinlar:
-                tip = tip_belirle(y["metin"], img_bgr, y["kutu"])
+        img = cv2.cvtColor(np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n), cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
+        balonlar, ham = [], []
+        v_var = False
+        for b in sayfa.get_text("dict")["blocks"]:
+            for l in b.get("lines", []):
+                txt, sb, kirmizi = "", None, False
+                for s in l["spans"]:
+                    t = s["text"].strip()
+                    if not t: continue
+                    v_var = True
+                    c = s.get("color", 0)
+                    if ((c>>16)&255) > 150 and ((c>>8)&255) < 90 and (c&255) < 90: kirmizi = True
+                    txt += (" " + t if txt else t)
+                    b0 = [v * sc for v in s["bbox"]]
+                    sb = b0 if sb is None else [min(sb[0],b0[0]), min(sb[1],b0[1]), max(sb[2],b0[2]), max(sb[3],b0[3])]
+                if not txt or sb is None: continue
+                no = txt.strip().rstrip('.')
+                cx, cy = (sb[0]+sb[2])/2, (sb[1]+sb[3])/2
+                if re.fullmatch(r'\d{1,3}', no) and (kirmizi or kirmizi_mi(img, sb)):
+                    balonlar.append({"no": int(no), "cx": cx, "cy": cy})
+                else:
+                    ham.append({"metin": txt, "bbox": sb})
+        if not v_var or not balonlar:
+            res, _ = ocr(img)
+            for kutu, metin, _ in (res or []):
+                xs, ys = [p[0] for p in kutu], [p[1] for p in kutu]
+                bb = [min(xs), min(ys), max(xs), max(ys)]
+                no = metin.strip().rstrip('.')
+                cx, cy = (bb[0]+bb[2])/2, (bb[1]+bb[3])/2
+                if re.fullmatch(r'\d{1,3}', no) and kirmizi_mi(img, bb):
+                    if not any(abs(e["cx"]-cx)<25 and abs(e["cy"]-cy)<25 for e in balonlar):
+                        balonlar.append({"no": int(no), "cx": cx, "cy": cy})
+                elif not v_var:
+                    ham.append({"metin": metin.strip(), "bbox": bb})
+        birlesik, kul = [], set()
+        for i, a in enumerate(ham):
+            if i in kul: continue
+            m, (x1, y1, x2, y2) = a["metin"], a["bbox"]
+            for j, b in enumerate(ham):
+                if i != j and j not in kul:
+                    bx1, by1, bx2, by2 = b["bbox"]
+                    if abs(bx1-x1) < 180 and abs(by1-y1) < 95 and (re.match(r'^[\+\-±0]', b["metin"].strip()) or re.match(r'^[A-ZML\s]+$', b["metin"].strip())):
+                        m += " " + b["metin"]
+                        x1, y1, x2, y2 = min(x1,bx1), min(y1,by1), max(x2,bx2), max(y2,by2)
+                        kul.add(j)
+            birlesik.append({"metin": m, "bbox": (x1,y1,x2,y2), "cx": (x1+x2)/2, "cy": (y1+y2)/2})
+        for o in birlesik:
+            if not balonlar: continue
+            eb = min(balonlar, key=lambda b: ((o["cx"]-b["cx"])**2 + (o["cy"]-b["cy"])**2)**0.5)
+            if ((o["cx"]-eb["cx"])**2 + (o["cy"]-eb["cy"])**2)**0.5 < 320:
+                tip, u, a = coz(o["metin"], img, o["bbox"])
                 if tip:
-                    ust, alt = tolerans_ayristir(y["metin"], tip)
-                    satir = f"{b['no']}_{tip},{ust},{alt}"
-                    if (b["no"], satir) not in tum_kayitlar:
-                        tum_kayitlar.append((b["no"], satir))
-
-    # Tüm sayfalardan gelen sonuçları balon numarasına göre sırala
-    tum_kayitlar.sort(key=lambda x: x[0])
-    csv_satirlari = [x[1] for x in tum_kayitlar]
-
-    out_csv = "HBT_CMM_Export.csv"
-    with open(out_csv, "w", encoding="utf-8") as f:
-        for s in csv_satirlari:
-            f.write(s + "\n")
-
-    onizleme_metni = "\n".join(csv_satirlari) if csv_satirlari else "Eşleşen balon ve ölçü bulunamadı."
-    return onizleme_metni, out_csv
+                    sat = f"{eb['no']}_{tip},{u},{a}"
+                    if (eb["no"], sat) not in tum: tum.append((eb["no"], sat))
+    tum.sort(key=lambda x: x[0])
+    satirlar = [x[1] for x in tum]
+    try:
+        yol = os.path.splitext(pdf_file.name)[0] + "_CMM.csv"
+        with open(yol, "w", encoding="utf-8") as f: f.write("\n".join(satirlar))
+    except Exception:
+        yol = os.path.join(os.path.expanduser("~"), "Desktop", "HBT_CMM_Export.csv")
+        with open(yol, "w", encoding="utf-8") as f: f.write("\n".join(satirlar))
+    return ("\n".join(satirlar) if satirlar else "Eşleşme bulunamadı."), f"✅ Kaydedildi:\n{yol}"
 
 with gr.Blocks(title="HBT CMM Export CSV") as demo:
     gr.Markdown("# 🛠️ HBT CMM Export CSV")
     with gr.Row():
         with gr.Column():
-            pdf_input = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
+            inp = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
             btn = gr.Button("🔍 Analiz Et ve CMM CSV Üret", variant="primary")
         with gr.Column():
-            output_preview = gr.Textbox(label="CSV Çıktı Önizleme (PC-DMIS CMM Formatı)", lines=15)
-            output_file = gr.File(label="HBT_CMM_Export.csv İndir")
-
-    btn.click(fn=teknik_resim_analiz_et, inputs=[pdf_input], outputs=[output_preview, output_file])
+            out_txt = gr.Textbox(label="CSV Çıktı Önizleme (PC-DMIS CMM Formatı)", lines=14)
+            out_msg = gr.Textbox(label="Kaydedilen Dosya Konumu (Otomatik Kayıt)", lines=2)
+    btn.click(fn=analiz_et, inputs=[inp], outputs=[out_txt, out_msg])
 
 if __name__ == '__main__':
-    threading.Thread(
-        target=lambda: demo.launch(inbrowser=False, share=False, server_port=7860),
-        daemon=True
-    ).start()
+    threading.Thread(target=lambda: demo.launch(inbrowser=False, share=False, server_port=7860), daemon=True).start()
     webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1100, height=750)
     webview.start()
