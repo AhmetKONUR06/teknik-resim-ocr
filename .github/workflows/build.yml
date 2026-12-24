@@ -14,14 +14,14 @@ jobs:
           python-version: '3.11'
       - name: Kutuphaneleri Yukle
         run: |
-          pip install pyinstaller pywebview gradio pymupdf paddlepaddle paddleocr opencv-python-headless numpy lxml
+          pip install pyinstaller pywebview gradio pymupdf paddlepaddle "paddleocr[all]" opencv-python-headless numpy lxml
       - name: Modelleri Indir ve EXE Derle
         run: |
           python -c "from paddleocr import PaddleOCR; PaddleOCR(use_angle_cls=False, lang='en')"
           $addData = @()
           if (Test-Path "$env:USERPROFILE\.paddleocr") { $addData += "--add-data", "$env:USERPROFILE\.paddleocr;paddleocr_models" }
           if (Test-Path "$env:USERPROFILE\.paddlex") { $addData += "--add-data", "$env:USERPROFILE\.paddlex;paddlex_models" }
-          pyinstaller --onefile --noconsole --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all webview --collect-all paddle --collect-all paddleocr --collect-all paddlex @addData arayuz_uygulamasi.py
+          pyinstaller --onefile --noconsole --copy-metadata paddleocr --copy-metadata paddlex --copy-metadata paddlepaddle --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all webview --collect-all paddle --collect-all paddleocr --collect-all paddlex @addData arayuz_uygulamasi.py
       - name: EXE Dosyasini Paketle
         uses: actions/upload-artifact@v4
         with:
