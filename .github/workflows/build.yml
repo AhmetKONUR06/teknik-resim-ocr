@@ -8,20 +8,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Python Kur
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - name: Kutuphaneleri Yukle
         run: |
-          pip install pyinstaller pywebview gradio pymupdf rapidocr_onnxruntime pandas opencv-python-headless
-
-      - name: EXE Derle
+          pip install pyinstaller pywebview gradio pymupdf paddlepaddle paddleocr opencv-python-headless numpy
+      - name: Modelleri Indir ve EXE Derle
         run: |
-          pyinstaller --onefile --noconsole --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all rapidocr_onnxruntime --collect-all webview arayuz_uygulamasi.py
-
+          python -c "from paddleocr import PaddleOCR; PaddleOCR(use_angle_cls=False, lang='en', show_log=False)"
+          pyinstaller --onefile --noconsole --collect-all gradio --collect-all gradio_client --collect-all safehttpx --collect-all groovy --collect-all webview --collect-all paddle --collect-all paddleocr --add-data "$env:USERPROFILE\.paddleocr;paddleocr_models" arayuz_uygulamasi.py
       - name: EXE Dosyasini Paketle
         uses: actions/upload-artifact@v4
         with:
