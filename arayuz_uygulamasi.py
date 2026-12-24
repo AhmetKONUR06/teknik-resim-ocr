@@ -1,15 +1,11 @@
-import os, sys, re, threading, webview, fitz, cv2
+import os, re, threading, webview, fitz, cv2
 import tkinter as tk
 from tkinter import filedialog
 import gradio as gr
 import numpy as np
+from rapidocr_onnxruntime import RapidOCR
 
-if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-    os.environ["PADDLEOCR_HOME"] = os.path.join(sys._MEIPASS, "paddleocr_models")
-    os.environ["PADDLEX_HOME"] = os.path.join(sys._MEIPASS, "paddlex_models")
-
-from paddleocr import PaddleOCR
-ocr_engine = PaddleOCR(use_angle_cls=False, lang='en')
+ocr = RapidOCR()
 
 def fmt(v):
     return "0" if abs(v) < 1e-9 else f"{v:.6f}".rstrip('0').rstrip('.')
@@ -28,10 +24,9 @@ def kirmizi_balonlari_bul(img):
         x, y, w, h, area = stats[i]
         if 12 < w < 140 and 12 < h < 140 and area > 60:
             roi = img[max(0, y-14):min(img.shape[0], y+h+14), max(0, x-14):min(img.shape[1], x+w+14)]
-            res = ocr_engine.ocr(cv2.resize(roi, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC))
+            res, _ = ocr(cv2.resize(roi, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC))
             no = None
-            for line in (res[0] if res and res[0] else []):
-                txt = line[1][0] if isinstance(line[1], (list, tuple)) else str(line[1])
+            for _, txt, _ in (res or []):
                 t = re.sub(r'[^0-9]', '', txt)
                 if t and 1 <= int(t) <= 99:
                     no = int(t)
@@ -118,15 +113,21 @@ def analiz_et(pdf_file):
                         ham.append({"metin": txt.strip(), "bbox": sb, "cx": cx, "cy": cy})
         if len(ham) < 3:
             ham = []
-            res = ocr_engine.ocr(img)
-            for line in (res[0] if res and res[0] else []):
-                kutu = line[0]
-                metin = line[1][0] if isinstance(line[1], (list, tuple)) else str(line[1])
-                xs, ys = [p[0] for p in kutu], [p[1] for p in kutu]
-                bb = [min(xs), min(ys), max(xs), max(ys)]
-                cx, cy = (bb[0]+bb[2])/2, (bb[1]+bb[3])/2
-                if any(abs(b["cx"]-cx)<40 and abs(b["cy"]-cy)<40 for b in balonlar) and re.fullmatch(r'\d{1,2}\.?', metin.strip()): continue
-                ham.append({"metin": metin.strip(), "bbox": bb, "cx": cx, "cy": cy})
+            # Her balonun etrafını 2.5x büyüterek yerel OCR yap (küçük toleransları kaçırmaz)
+            for b in balonlar:
+                x1, y1 = max(0, int(b["cx"] - 260)), max(0, int(b["cy"] - 110))
+                x2, y2 = min(img.shape[1], int(b["cx"] + 280)), min(img.shape[0], int(b["cy"] + 240))
+                crop = img[y1:y2, x1:x2]
+                big = cv2.resize(crop, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                res, _ = ocr(big)
+                for kutu, metin, _ in (res or []):
+                    xs = [p[0]/2.5 + x1 for p in kutu]
+                    ys = [p[1]/2.5 + y1 for p in kutu]
+                    bb = [min(xs), min(ys), max(xs), max(ys)]
+                    cx, cy = (bb[0]+bb[2])/2, (bb[1]+bb[3])/2
+                    if any(abs(bl["cx"]-cx)<40 and abs(bl["cy"]-cy)<40 for bl in balonlar) and re.fullmatch(r'\d{1,2}\.?', metin.strip()): continue
+                    if not any(abs(h["cx"]-cx)<15 and abs(h["cy"]-cy)<15 and h["metin"]==metin.strip() for h in ham):
+                        ham.append({"metin": metin.strip(), "bbox": bb, "cx": cx, "cy": cy})
         birlesik, kul = [], set()
         for i, a in enumerate(ham):
             if i in kul: continue
