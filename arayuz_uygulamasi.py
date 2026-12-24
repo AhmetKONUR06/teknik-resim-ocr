@@ -1,11 +1,14 @@
-import os, re, threading, webview, fitz, cv2
+import os, sys, re, threading, webview, fitz, cv2
 import tkinter as tk
 from tkinter import filedialog
 import gradio as gr
 import numpy as np
-from rapidocr_onnxruntime import RapidOCR
 
-ocr = RapidOCR()
+if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+    os.environ["PADDLEOCR_HOME"] = os.path.join(sys._MEIPASS, "paddleocr_models")
+
+from paddleocr import PaddleOCR
+ocr_engine = PaddleOCR(use_angle_cls=False, lang='en', show_log=False)
 
 def fmt(v):
     return "0" if abs(v) < 1e-9 else f"{v:.6f}".rstrip('0').rstrip('.')
@@ -19,7 +22,7 @@ def kirmizi_balonlari_bul(img):
     mask = ((r.astype(int) - np.maximum(g, b).astype(int)) > 45).astype(np.uint8) * 255
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
     kapali = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    num, labels, stats, centroids = cv2.connectedComponentsWithStats(kapali)
+    num, _, stats, centroids = cv2.connectedComponentsWithStats(kapali)
     balonlar = []
     for i in range(1, num):
         x, y, w, h, area = stats[i]
@@ -27,10 +30,10 @@ def kirmizi_balonlari_bul(img):
             pad = 14
             roi = img[max(0, y-pad):min(img.shape[0], y+h+pad), max(0, x-pad):min(img.shape[1], x+w+pad)]
             roi_big = cv2.resize(roi, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-            res, _ = ocr(roi_big)
+            res = ocr_engine.ocr(roi_big, cls=False)
             no = None
-            for _, txt, _ in (res or []):
-                t = re.sub(r'[^0-9]', '', txt)
+            for line in (res[0] if res and res[0] else []):
+                t = re.sub(r'[^0-9]', '', line[1][0])
                 if t and 1 <= int(t) <= 99:
                     no = int(t)
                     break
@@ -134,21 +137,41 @@ def analiz_et(pdf_file):
     doc = fitz.open(pdf_file.name)
     tum = []
     for sayfa in doc:
-        pix = sayfa.get_pixmap(dpi=300)
+        sc = 350 / 72.0
+        pix = sayfa.get_pixmap(dpi=350)
         img = cv2.cvtColor(np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n), cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
         balonlar = kirmizi_balonlari_bul(img)
         if not balonlar:
             continue
 
-        res, _ = ocr(img)
         ham = []
-        for kutu, metin, _ in (res or []):
-            xs, ys = [p[0] for p in kutu], [p[1] for p in kutu]
-            bb = [min(xs), min(ys), max(xs), max(ys)]
-            cx, cy = (bb[0]+bb[2])/2, (bb[1]+bb[3])/2
-            if any(abs(b["cx"]-cx) < 35 and abs(b["cy"]-cy) < 35 for b in balonlar) and re.fullmatch(r'\d{1,2}\.?', metin.strip()):
-                continue
-            ham.append({"metin": metin.strip(), "bbox": bb, "cx": cx, "cy": cy})
+        # 1. Vektör katmanı kontrolü
+        for b in sayfa.get_text("dict")["blocks"]:
+            for l in b.get("lines", []):
+                txt, sb = "", None
+                for s in l["spans"]:
+                    t = s["text"].strip()
+                    if not t: continue
+                    txt += (" " + t if txt else t)
+                    b0 = [v * sc for v in s["bbox"]]
+                    sb = b0 if sb is None else [min(sb[0],b0[0]), min(sb[1],b0[1]), max(sb[2],b0[2]), max(sb[3],b0[3])]
+                if txt and sb:
+                    cx, cy = (sb[0]+sb[2])/2, (sb[1]+sb[3])/2
+                    if not (any(abs(bl["cx"]-cx)<40 and abs(bl["cy"]-cy)<40 for bl in balonlar) and re.fullmatch(r'\d{1,2}\.?', txt.strip())):
+                        ham.append({"metin": txt.strip(), "bbox": sb, "cx": cx, "cy": cy})
+
+        # 2. Vektör metin yetersizse PaddleOCR (PP-OCRv4) devreye girer
+        if len(ham) < 3:
+            ham = []
+            res = ocr_engine.ocr(img, cls=False)
+            for line in (res[0] if res and res[0] else []):
+                kutu, (metin, _) = line[0], line[1]
+                xs, ys = [p[0] for p in kutu], [p[1] for p in kutu]
+                bb = [min(xs), min(ys), max(xs), max(ys)]
+                cx, cy = (bb[0]+bb[2])/2, (bb[1]+bb[3])/2
+                if any(abs(b["cx"]-cx)<40 and abs(b["cy"]-cy)<40 for b in balonlar) and re.fullmatch(r'\d{1,2}\.?', metin.strip()):
+                    continue
+                ham.append({"metin": metin.strip(), "bbox": bb, "cx": cx, "cy": cy})
 
         birlesik, kul = [], set()
         for i, a in enumerate(ham):
@@ -157,7 +180,7 @@ def analiz_et(pdf_file):
             for j, b in enumerate(ham):
                 if i != j and j not in kul:
                     bx1, by1, bx2, by2 = b["bbox"]
-                    if abs(bx1 - x1) < 170 and abs(by1 - y1) < 85:
+                    if abs(bx1 - x1) < 190 and abs(by1 - y1) < 95:
                         if re.match(r'^[\+\-±0]', b["metin"].strip()) or re.fullmatch(r'[A-ZML\s]{1,8}', b["metin"].strip()):
                             m += " " + b["metin"]
                             x1, y1, x2, y2 = min(x1,bx1), min(y1,by1), max(x2,bx2), max(y2,by2)
@@ -167,17 +190,14 @@ def analiz_et(pdf_file):
         for o in birlesik:
             if not any(c in o["metin"] for c in ["±", "+", "-", "Ø", "ø", "R", "0."]):
                 continue
-            en_yakin = None
-            en_kucuk_skor = 1e9
+            en_yakin, en_kucuk_skor = None, 1e9
             for b in balonlar:
-                dx = o["cx"] - b["cx"]
-                dy = o["cy"] - b["cy"]
+                dx, dy = o["cx"] - b["cx"], o["cy"] - b["cy"]
                 mesafe = (dx**2 + dy**2)**0.5
-                yon_cezasi = 0 if (dy >= -25 and abs(dx) < 220) else 140
+                yon_cezasi = 0 if (dy >= -30 and abs(dx) < 250) else 150
                 skor = mesafe + yon_cezasi
-                if skor < en_kucuk_skor and mesafe < 260:
-                    en_kucuk_skor = skor
-                    en_yakin = b
+                if skor < en_kucuk_skor and mesafe < 300:
+                    en_kucuk_skor, en_yakin = skor, b
             if en_yakin:
                 tip, u, a = satir_coz(o["metin"], img, o["bbox"])
                 if tip:
@@ -217,7 +237,7 @@ with gr.Blocks(title="HBT CMM Export CSV") as demo:
             inp = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
             btn_analiz = gr.Button("🔍 Analiz Et", variant="primary")
         with gr.Column():
-            out_txt = gr.Textbox(label="CSV Çıktı Önizleme (Düzenlenebilir PC-DMIS Formatı)", lines=14, interactive=True)
+            out_txt = gr.Textbox(label="CSV Çıktı Önizleme (Düzenlenebilir PC-DMIS Formatı)", lines=15, interactive=True)
             btn_indir = gr.Button("💾 CSV Dosyasını İndir (Nereye Kaydedilsin?)", variant="secondary")
             out_msg = gr.Textbox(label="Durum", lines=2)
     btn_analiz.click(fn=analiz_et, inputs=[inp], outputs=[out_txt, out_msg])
