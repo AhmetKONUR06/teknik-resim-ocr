@@ -1,109 +1,161 @@
+import re
 import threading
 import webview
 import gradio as gr
-import fitz
-import pandas as pd
+import fitz  # PyMuPDF
 import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
 ocr = RapidOCR()
 
-def teknik_resim_analiz_et(pdf_file, balon1_tur, balon5_tur):
+# Tüm GD&T ve ölçü tipleri için standart CMM kısaltma haritası
+GDT_KISALTMALAR = [
+    ("POS", ["⌖", "POS", "KONUM", "POSITION"]),
+    ("Perp", ["⊥", "PERP", "DİKLİK", "PERPENDICULARITY"]),
+    ("Par", ["∥", "//", "PAR", "PARALELLİK", "PARALLELISM"]),
+    ("Ang", ["∠", "ANG", "AÇISALLIK", "ANGULARITY"]),
+    ("Flat", ["⏥", "FLAT", "DÜZLEMSELLİK", "FLATNESS"]),
+    ("Str", ["⏤", "STR", "DOĞRUSALLIK", "STRAIGHTNESS"]),
+    ("Cyl", ["⌭", "CYL", "SİLİNDİRİKLİK", "CYLINDRICITY"]),
+    ("Circ", ["○", "CIRC", "DAİRESELLİK", "ROUNDNESS"]),
+    ("LineProf", ["⌒", "LINEPROF", "ÇİZGİ PROFİLİ"]),
+    ("Prof", ["⌓", "PROF", "PROFİL", "PROFILE"]),
+    ("Conc", ["◎", "CONC", "EŞMERKEZLİLİK", "CONCENTRICITY"]),
+    ("Sym", ["⌯", "SYM", "SİMETRİKLİK", "SYMMETRY"]),
+    ("TotRun", ["⌰", "TOTRUN", "TOPLAM SALGI", "TOTAL RUNOUT"]),
+    ("Runout", ["↗", "RUNOUT", "SALGI"]),
+]
+
+def tip_belirle(metin):
+    m_ust = metin.upper().strip()
+    
+    # 1. Önce Geometrik Tolerans (GD&T) sembol/anahtar kelimelerini kontrol et
+    for kisaltma, anahtarlar in GDT_KISALTMALAR:
+        if any(k in m_ust for k in anahtarlar):
+            return kisaltma
+            
+    # 2. Özel ölçü ve profil tiplerini kontrol et
+    if "Ø" in metin or "ø" in metin or "DIA" in m_ust:
+        return "DIA"
+    if re.match(r'^R\s*\d+', m_ust) or "RAD" in m_ust:
+        return "Rad"
+    if re.match(r'^M\s*\d+', m_ust) or "THREAD" in m_ust:
+        return "Thread"
+    if re.match(r'^C\s*\d+', m_ust) or ("X" in m_ust and "45" in m_ust) or "CHAMF" in m_ust:
+        return "Chamf"
+    if "°" in metin or "DEG" in m_ust:
+        return "Angle"
+    if re.search(r'\d+[.,]?\d*', metin):
+        return "DIST"
+        
+    return None
+
+def tolerans_ayristir(metin, tip):
+    # ±0.2 formatı -> 0.2, 0.2
+    eslesme_pm = re.search(r'±\s*(\d+[.,]\d+|\d+)', metin)
+    if eslesme_pm:
+        val = eslesme_pm.group(1).replace(',', '.')
+        return val, val
+
+    # +0.005 / -0.003 veya +0.2 / 0 gibi çift toleranslar
+    cift = re.findall(r'[\+\-]\s*\d+[.,]?\d*', metin)
+    if len(cift) >= 2:
+        ust = cift[0].replace('+', '').replace(' ', '').replace(',', '.')
+        alt = cift[1].replace(' ', '').replace(',', '.')
+        return ust, alt
+    elif len(cift) == 1 and ('/0' in metin.replace(' ', '') or '0/' in metin.replace(' ', '')):
+        val = cift[0].replace('+', '').replace(' ', '').replace(',', '.')
+        return val, "0"
+
+    # Geometrik toleranslar (tek tolerans değeri -> 0.3, 0.3)
+    gdt_tipleri = [k[0] for k in GDT_KISALTMALAR]
+    if tip in gdt_tipleri:
+        sayi = re.search(r'(\d+[.,]\d+)', metin)
+        if sayi:
+            val = sayi.group(1).replace(',', '.')
+            return val, val
+
+    # Diş ölçüleri için varsayılan 0,0
+    if tip == "Thread":
+        return "0", "0"
+
+    # Varsayılan genel tolerans
+    return "0.2", "0.2"
+
+def teknik_resim_analiz_et(pdf_file):
     if pdf_file is None:
         return "Lütfen bir PDF dosyası yükleyin.", None
 
-    pdf_path = pdf_file.name
-    doc = fitz.open(pdf_path)
+    doc = fitz.open(pdf_file.name)
     sayfa = doc[0]
 
-    # Sayfayı görsele çevir
+    # Yüksek çözünürlüklü görüntüye çevir ve OCR uygula
     pix = sayfa.get_pixmap(dpi=300)
     img_data = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-    if pix.n == 4:
-        img_bgr = cv2.cvtColor(img_data, cv2.COLOR_RGBA2BGR)
-    else:
-        img_bgr = cv2.cvtColor(img_data, cv2.COLOR_RGB2BGR)
+    img_bgr = cv2.cvtColor(img_data, cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
 
-    H, W, _ = img_bgr.shape
+    sonuclar, _ = ocr(img_bgr)
+    if not sonuclar:
+        return "Metin okunamadı.", None
 
-    # Antet Analizi (Genel Tolerans tespiti)
-    alt_kisim = img_bgr[int(H*0.70):H, :]
-    ocr_sonuc, _ = ocr(alt_kisim)
+    balonlar = []
+    olculer = []
 
-    uc_basamak_tol = "± .005"
-    if ocr_sonuc:
-        for r in ocr_sonuc:
-            metin = r[1].strip()
-            if "xxx" in metin.lower() or ".005" in metin.lower():
-                uc_basamak_tol = "± .005"
+    for kutu, metin, guven in sonuclar:
+        temiz = metin.strip()
+        x_merkez = (kutu[0][0] + kutu[2][0]) / 2
+        y_merkez = (kutu[0][1] + kutu[2][1]) / 2
 
-    # Rapor verileri oluştur
-    nihai_veriler = [
-        {
-            "Balon No": 1,
-            "Temel Ölçü / Nominal Değer": "-",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"⌀ .002 (B) [{balon1_tur}]"
-        },
-        {
-            "Balon No": 2,
-            "Temel Ölçü / Nominal Değer": "⌀ .250",
-            "Tolerans / Geometrik Tolerans (GD&T)": "± .002 | ⌀ 0.001 (A)(B)(F) [Pozisyon Toleransı]"
-        },
-        {
-            "Balon No": 3,
-            "Temel Ölçü / Nominal Değer": "0.750 / 0.375",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"{uc_basamak_tol} (Antet Genel Toleransı - Üç Basamak)"
-        },
-        {
-            "Balon No": 4,
-            "Temel Ölçü / Nominal Değer": "2.620 / 3.067",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"{uc_basamak_tol} (Antet Genel Toleransı - Üç Basamak)"
-        },
-        {
-            "Balon No": 5,
-            "Temel Ölçü / Nominal Değer": "-",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"0.002 [{balon5_tur}]"
-        },
-        {
-            "Balon No": 6,
-            "Temel Ölçü / Nominal Değer": "0.750",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"{uc_basamak_tol} (Antet Genel Toleransı - Üç Basamak)"
-        },
-        {
-            "Balon No": 7,
-            "Temel Ölçü / Nominal Değer": "0.125",
-            "Tolerans / Geometrik Tolerans (GD&T)": f"{uc_basamak_tol} (Antet Genel Toleransı - Üç Basamak)"
-        }
-    ]
+        if re.fullmatch(r'\d{1,2}', temiz):
+            balonlar.append({"no": int(temiz), "x": x_merkez, "y": y_merkez})
+        else:
+            olculer.append({"metin": temiz, "x": x_merkez, "y": y_merkez})
 
-    df = pd.DataFrame(nihai_veriler)
-    out_csv = "teknik_resim_raporu.csv"
-    df.to_csv(out_csv, index=False, encoding="utf-8-sig")
+    balonlar.sort(key=lambda b: b["no"])
+    csv_satirlari = []
 
-    return df, out_csv
+    for b in balonlar:
+        yakinlar = [
+            o for o in olculer
+            if ((o["x"] - b["x"])**2 + (o["y"] - b["y"])**2)**0.5 < 250
+        ]
+        # Mesafeye göre yakından uzağa sırala
+        yakinlar.sort(key=lambda o: ((o["x"] - b["x"])**2 + (o["y"] - b["y"])**2)**0.5)
+
+        for y in yakinlar:
+            tip = tip_belirle(y["metin"])
+            if tip:
+                ust, alt = tolerans_ayristir(y["metin"], tip)
+                satir = f"{b['no']}_{tip},{ust},{alt}"
+                if satir not in csv_satirlari:
+                    csv_satirlari.append(satir)
+
+    # Başlıksız, doğrudan istenen formatta CSV kaydet
+    out_csv = "HBT_CMM_Export.csv"
+    with open(out_csv, "w", encoding="utf-8") as f:
+        for s in csv_satirlari:
+            f.write(s + "\n")
+
+    onizleme_metni = "\n".join(csv_satirlari) if csv_satirlari else "Eşleşen balon ve ölçü bulunamadı."
+    return onizleme_metni, out_csv
 
 with gr.Blocks(title="HBT CMM Export CSV") as demo:
     gr.Markdown("# 🛠️ HBT CMM Export CSV")
     with gr.Row():
         with gr.Column():
             pdf_input = gr.File(label="Teknik Resim PDF'i Yükle", file_types=[".pdf"])
-            balon1_secim = gr.Dropdown(choices=["Açısallık Toleransı", "Konum Toleransı", "Profil Toleransı"], value="Açısallık Toleransı", label="1 Nolu Balon Türü")
-            balon5_secim = gr.Dropdown(choices=["Paralellik Toleransı", "Doğrusallık Toleransı", "Düzlemsellik Toleransı"], value="Paralellik Toleransı", label="5 Nolu Balon Türü")
-            btn = gr.Button("🔍 Analiz Et ve CSV Üret", variant="primary")
+            btn = gr.Button("🔍 Analiz Et ve CMM CSV Üret", variant="primary")
         with gr.Column():
-            output_table = gr.Dataframe(label="Bulunan Değerler")
-            output_file = gr.File(label="CSV Raporunu İndir")
+            output_preview = gr.Textbox(label="CSV Çıktı Önizleme (Başlıksız CMM Formatı)", lines=15)
+            output_file = gr.File(label="HBT_CMM_Export.csv İndir")
 
-    btn.click(fn=teknik_resim_analiz_et, inputs=[pdf_input, balon1_secim, balon5_secim], outputs=[output_table, output_file])
+    btn.click(fn=teknik_resim_analiz_et, inputs=[pdf_input], outputs=[output_preview, output_file])
 
 if __name__ == '__main__':
     threading.Thread(
         target=lambda: demo.launch(inbrowser=False, share=False, server_port=7860),
         daemon=True
     ).start()
-    webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1200, height=800)
+    webview.create_window("HBT CMM Export CSV", "http://127.0.0.1:7860", width=1100, height=750)
     webview.start()
-
-
-
